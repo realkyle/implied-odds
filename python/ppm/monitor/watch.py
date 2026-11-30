@@ -178,6 +178,19 @@ class BackupAudit:
         return f"ALERT kind=backup-audit venue=s3 detail={self.detail!r}"
 
 
+@dataclass(frozen=True, slots=True)
+class MergeOverdue:
+    """The merger still hasn't merged `day` hours after its grace ended (PLAN 2h). The
+    text is the merger's original log line, so existing greps keep working."""
+
+    label: ClassVar[str] = "ALERT"
+    day: str
+    late_ms: int
+
+    def format(self) -> str:
+        return f"ALERT kind=merge-overdue day={self.day} hours_late={self.late_ms / 3.6e6:.1f}"
+
+
 Event = (
     Gap
     | Silent
@@ -187,6 +200,7 @@ Event = (
     | ProbeAlert
     | BackupFailed
     | BackupAudit
+    | MergeOverdue
     | Recovered
 )
 

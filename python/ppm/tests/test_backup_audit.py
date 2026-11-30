@@ -240,13 +240,15 @@ class RecordingNotifier:
 
 @pytest.fixture
 def settings(tmp_path):
-    return replace(Settings.from_env(), data_dir=tmp_path, backup_bucket="b", ntfy_topic=None)
+    return replace(
+        Settings.from_env(), data_dir=tmp_path, backup_bucket="b", discord_webhook_url=None
+    )
 
 
 @pytest.fixture
 def sent(monkeypatch):
     notifier = RecordingNotifier()
-    monkeypatch.setattr(cli, "_notifier", lambda ntfy: notifier)
+    monkeypatch.setattr(cli, "_notifier", lambda push: notifier)
     monkeypatch.setattr(cli, "now_ms", lambda: NOW)
     return notifier.events
 
@@ -276,7 +278,7 @@ def test_cli_suspended_versioning_exits_1(settings, sent):
 
 
 def test_alert_text_is_capped_but_terminal_lists_everything(settings, sent, capsys):
-    # Review finding: a bulk overwrite must not produce a push over ntfy's 4096 bytes.
+    # Review finding: a bulk overwrite must keep the alert short (Discord holds 2000 chars).
     many = (
         healthy()
         + [v(f"vm/tables/x/date=2026-11-{d:02d}/part-1.parquet", 1, vid="v2") for d in range(1, 30)]
@@ -285,7 +287,7 @@ def test_alert_text_is_capped_but_terminal_lists_everything(settings, sent, caps
     assert asyncio.run(cli._backup_status(settings, FakeLister(many))) == 1
     detail = sent[0].detail
     assert detail.startswith("29 problems: ") and detail.endswith("; … 26 more")
-    assert len(sent[0].format().encode()) < 4096
+    assert len(sent[0].format()) < 2000
     assert capsys.readouterr().out.count("PROBLEM  ") == 29
 
 

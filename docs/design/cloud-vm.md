@@ -275,7 +275,7 @@ vm/probe/<timestamp>.txt      left by `ppm backup --check-permissions`
 4. Upload the manifest snapshot, then the head, **last**.
 
 A refused pass (`fork`, `integrity`) or an S3 error logs `ALERT kind=backup` and is
-pushed via ntfy once per distinct problem; `RECOVERED` follows when a pass succeeds again.
+pushed to Discord once per distinct problem (ntfy before Stage 2i); `RECOVERED` follows when a pass succeeds again.
 
 **Policy details**
 - CreateMultipartUpload and UploadPart can't carry `If-None-Match`, so the Deny exempts
@@ -543,13 +543,13 @@ then a pure `audit()`:
 - **Versioning still `Enabled`** (`GetBucketVersioning`; added after the diff review). With
   versioning suspended an overwrite replaces the only version, so the count would still be
   1 and prove nothing.
-- **Exit codes:** 0 ok; 1 problem (logged as `ALERT kind=backup-audit`, pushed to ntfy if
-  `PPM_NTFY_TOPIC` is set); 2 can't check (no bucket, missing profile, expired SSO, S3
+- **Exit codes:** 0 ok; 1 problem (logged as `ALERT kind=backup-audit`, pushed to Discord if
+  `PPM_DISCORD_WEBHOOK_URL` is set; ntfy before Stage 2i); 2 can't check (no bucket, missing profile, expired SSO, S3
   error), printed only.
 
 ```
 laptop (AWS_PROFILE=ppm) ──ListObjectVersions vm/──▶ S3 (versioned)
-  audit(versions, now) → 2 lines + PROBLEM lines → exit 0/1/2; on 1: log + ntfy
+  audit(versions, now) → 2 lines + PROBLEM lines → exit 0/1/2; on 1: log + Discord
 ```
 
 | Decision | Alternatives | Why |
@@ -583,7 +583,7 @@ both fixed:
 - *Suspended versioning would pass silently* (an overwrite replaces the single version). Owner
   chose to add the `GetBucketVersioning` check; `audit()` takes the status as a required
   keyword so no caller can skip it.
-- *A bulk overwrite would make one huge push* (ntfy turns > 4096 bytes into an attachment).
+- *A bulk overwrite would make one huge push* (ntfy turned > 4096 bytes into an attachment; Discord's limit is 2000 characters).
   The alert now carries the count plus the first 3 problems; the terminal lists all.
 
 ### Limits and open risks after 2f
@@ -689,8 +689,9 @@ flight, even with a healthy writer, and the VM skipped 2026-11-15 three hours in
 Plus a cheap **merge-overdue** line: whenever an hourly run ends with a due day still
 unmerged (queue busy for the whole 60 s, Redis error, or a merge that raises), the merger
 logs `ALERT kind=merge-overdue day=D hours_late=N` (WARNING) for each such day ≥ 2 h past
-its D+1 02:00 grace, i.e. from the 04:07 check on. It is log-only (the merger has no
-notifier, and ntfy is off on the VM), so someone has to read `vm.sh logs merger`; the 2f
+its D+1 02:00 grace, i.e. from the 04:07 check on. It was log-only (the merger had no
+notifier, and ntfy was off on the VM), so someone had to read `vm.sh logs merger`; since
+Stage 2i (§15) it is also pushed to Discord, once per day per process. The 2f
 head-age check (26 h) stays the backstop. The first version alerted only on the "busy
 queue" path; the review showed a Redis error or a failing merge would end every hour as
 just `merge failed`, so the check moved after the error handling.
@@ -726,3 +727,102 @@ granularity.
 
 The 1.2 s matches the cause: the one-shot check landed inside the 0.2–0.7 s publish burst,
 and polling for one more second gets past it.
+
+## 15. Stage 2i: Discord alerts (2026-11-30)
+
+**Problem.** On the owner's iPhone, ntfy pushes only arrived while the ntfy app was open.
+ntfy had also never been switched on on the VM, so every VM alert was a log line that
+nobody read. 2d3 makes the VM canonical, and an alert nobody sees doesn't close the
+silent-loss risk.
+
+**Choice** (owner, 2026-11-28): a Discord channel webhook. The alternatives were fixing the
+ntfy phone settings, or Pushover ($5, an app only for alerts). Discord is already on the
+phone, a curl with the app closed buzzed it (pre-check 2026-11-29), and the change is one
+new class behind the `Notifier` protocol. No new dependency: it uses the existing `httpx`.
+
+```text
+monitor ─┐                                       ┌─▶ log line (always)
+backup  ─┼─ event ─▶ FanoutNotifier ─────────────┤
+         │                                       └─▶ DiscordNotifier ─POST ?wait=true─▶ channel ─▶ phone
+merger ──┴─ MergeOverdue (pushed once per day) ──────▶ DiscordNotifier
+laptop `backup --status` ─ BackupAudit ─▶ same fanout (URL from the macOS Keychain)
+```
+
+**Decisions** (owner, 2026-11-30):
+
+| Question | Chosen | Rejected |
+|---|---|---|
+| ntfy | **Removed** (class, `PPM_NTFY_TOPIC`, tests) | Keep alongside: a free second channel, but it was never live and can't reach iOS |
+| Which alerts push | **All**: monitor, VM `backup --loop`, `merge-overdue`, laptop `backup --status` | Monitor + backup only. `merge-overdue` is the failure that went unseen on 2026-11-15 |
+| 429 (rate limit) | **One retry** after `min(retry_after, 5 s)`, then drop + log | Drop + log (could lose the 6th push of a Redis-down burst); a queued sender following the rate-limit headers (more code for a burst seen ~never) |
+
+**Behaviour** (`monitor/notify.py`, `DiscordNotifier`):
+- **Request:** POST `{"content", "username": "ppm", "allowed_mentions": {"parse": []}}`
+  to the webhook URL with `wait=true` merged into its query. With `wait=true`, a 200 means
+  the message was created, not just queued. Empty `allowed_mentions` means no text can
+  ping anyone. The text is ⚠️/✅ plus the log line, cut to 2000 characters with `…`.
+- **429:** wait the JSON `retry_after`, else the `Retry-After` header, else 1 s, capped at
+  5 s, then retry once. The monitor awaits pushes inline, so the worst stall is
+  ≈ 5 + 5 + 5 = 15 s (the 5 s is a total deadline per request, `asyncio.timeout`; httpx's
+  own `timeout=` is per phase, so it alone allowed ~35 s: found in review), against its 150 s silent threshold. 5xx errors and timeouts are not
+  retried: the event is in the log either way, and a retry loop is how you earn
+  Discord's IP ban (10,000 invalid responses in 10 min).
+- **401 / 403 / 404:** pushes are disabled until restart, with one ERROR line. Discord's
+  docs say to stop using a webhook that answers 404.
+- **The URL is a secret** (it contains the token):
+  - Log lines carry only the exception type or the HTTP status.
+  - httpx's own request log stays at WARNING (`cli.py`).
+  - `Settings` leaves the field out of `repr`.
+  - A malformed value is reported without echoing it, and treated as unset (`discord off`
+    in the startup line). A service crash-looping on a bad secret would stop monitoring
+    entirely.
+- **Who has the URL:** in Compose only `monitor`, `backup` and `merger` get
+  `PPM_DISCORD_WEBHOOK_URL`. The recorders and the writer never see it.
+- **merge-overdue dedupe:** the merger keeps an in-memory set of days already pushed. The
+  log line still repeats hourly. A restart pushes a still-stuck day again, which is fine
+  (it is still stuck).
+
+**Bug found by a test while building:** httpx's `params=` *replaces* a query already in
+the URL instead of merging into it. A webhook URL with `?thread_id=` would have lost its
+thread. `wait=true` is now merged once in the constructor (`URL.copy_merge_params`).
+
+**Tests:** pytest 375 → 410 (ntfy tests replaced).
+- **Fake transport (`httpx.MockTransport`):** body shape; Gap not pushed; query kept;
+  2000-character cap.
+- **Failure cases:** 500, 502, 400 and connect/read timeouts each mean exactly 1 request,
+  no sleep, logged, no raise. 429 then 200 → delivered after one wait. 429 twice → exactly
+  2 requests. The wait is capped (60 → 5 s) and falls back to the header, then to 1 s, for
+  NaN or negative values. 401/403/404 → 1 request, then silence.
+- **Secret check:** the fake token never appears in any log or in `repr(Settings)`.
+- **merge-overdue:** 3 hourly passes → 3 log lines and 1 push; 2 days → 2 pushes.
+- **`--test-notify`:** unset / ok / failing.
+- **Mutation checks:** 5 (no wait cap, unbounded retry, no dedupe, no disable, no
+  2000-character cap). Each one fails at least one test.
+
+**Review (subagent), all fixed with a test each:**
+- *Medium:* `httpx.URL` raises `InvalidURL`, which is not a `ValueError`. A bad port or a
+  control character in the URL escaped `_discord`, and monitor, merger and backup would
+  have crash-looped. Now it's re-raised as a fixed-text `ValueError`, and surrounding
+  whitespace (a CRLF `.env`) is stripped.
+- *Medium:* `docker-compose.faulttest.yml` still blanked `PPM_NTFY_TOPIC`. Compose merges
+  `environment` maps key by key, so the test stack would have inherited the real URL. It
+  now blanks `PPM_DISCORD_WEBHOOK_URL` for monitor and merger (checked with
+  `compose config --no-interpolate`).
+- *Medium (test gap):* nothing proved that httpx's request log stays muted. New tests
+  check `_configure_logging` leaves httpx at ≥ WARNING, and run `--test-notify` with every
+  logger at DEBUG and look for the token.
+- *Low:* the merger's push ran outside `_merge_hour`'s `try`, so it is now guarded. The
+  per-phase timeout is replaced by a total deadline (above).
+- *Accepted:* a day is marked pushed before the push. If that one push fails, the phone
+  doesn't hear about that day again until a restart, but the log line still repeats
+  hourly. This is the agreed "once per day, 5xx not retried".
+
+**Install (owner; Claude never sees the URL):**
+- **VM:** `read -rs U; umask 077; printf 'PPM_DISCORD_WEBHOOK_URL=%s\n' "$U" >> /srv/ppm/app/.env; unset U`, then deploy, then
+  `docker compose -p ppm exec -T monitor ppm monitor --test-notify </dev/null`.
+- **Laptop:** `security add-generic-password -s ppm-discord-webhook -a ppm -w` once, then
+  `PPM_DISCORD_WEBHOOK_URL=$(security find-generic-password -s ppm-discord-webhook -w) … ppm backup --status`.
+  The laptop monitor stays push-off: it isn't canonical, and it would double every VM alert.
+
+**Live result:** pending (one real test alert on the VM: seconds from the `ALERT kind=test`
+log line to the phone buzzing).

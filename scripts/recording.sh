@@ -23,7 +23,7 @@ cmd_for() {
   case "$1" in
     writer) echo "uv run ppm writer" ;;
     merger) echo "uv run ppm merge --loop" ;;
-    monitor) echo "uv run ppm monitor" ;;   # phone pushes: export PPM_NTFY_TOPIC before start
+    monitor) echo "uv run ppm monitor" ;;   # log only: the VM monitor pushes to Discord
     *)      echo "uv run ppm record $1" ;;
   esac
 }

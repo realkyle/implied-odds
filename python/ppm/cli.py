@@ -42,9 +42,16 @@ from ppm.config import Settings
 from ppm.faulttest.runner import SCENARIOS as FAULT_SCENARIOS
 from ppm.faulttest.runner import main as faulttest_main
 from ppm.integrity.manifest import Manifest
-from ppm.monitor.notify import FanoutNotifier, LogNotifier, Notifier, NtfyNotifier
+from ppm.monitor.notify import DiscordNotifier, FanoutNotifier, LogNotifier, Notifier
 from ppm.monitor.service import Monitor, build_watches
-from ppm.monitor.watch import BackupAudit, BackupFailed, ProbeAlert, Recovered, WriterWatch
+from ppm.monitor.watch import (
+    BackupAudit,
+    BackupFailed,
+    MergeOverdue,
+    ProbeAlert,
+    Recovered,
+    WriterWatch,
+)
 from ppm.pipeline.bus import DiskSpool, RedisBus, StreamConsumer, wait_until_drained
 from ppm.pipeline.clock import floor_tick, next_tick, now_ms, sleep_until
 from ppm.recorders.base import Recorder
@@ -132,18 +139,26 @@ async def _merge(settings: Settings, day: str | None, loop: bool) -> None:
     stop = _stop_event()
     redis = Redis.from_url(settings.redis_url, socket_timeout=5, socket_connect_timeout=5)
     log = logging.getLogger("ppm.merge")
-    log.info("merger started")
-    run_at = floor_tick(now_ms(), MERGE_EVERY_MS) + MERGE_OFFSET_MS  # also once at start
-    while not stop.is_set():
-        if now_ms() >= run_at:
-            await _merge_hour(merger, redis, stop, log)
-            run_at = next_tick(now_ms(), MERGE_EVERY_MS) + MERGE_OFFSET_MS
-        await sleep_until(min(run_at, now_ms() + 60_000), stop)
+    async with httpx.AsyncClient() as http:
+        discord = _discord(settings, http)
+        log.info("merger started, discord %s", "on" if discord else "off")
+        pushed: set[str] = set()  # overdue days already pushed by this process
+        run_at = floor_tick(now_ms(), MERGE_EVERY_MS) + MERGE_OFFSET_MS  # also once at start
+        while not stop.is_set():
+            if now_ms() >= run_at:
+                await _merge_hour(merger, redis, stop, log, discord, pushed)
+                run_at = next_tick(now_ms(), MERGE_EVERY_MS) + MERGE_OFFSET_MS
+            await sleep_until(min(run_at, now_ms() + 60_000), stop)
     await redis.aclose()
 
 
 async def _merge_hour(
-    merger: DailyMerger, redis: Redis, stop: asyncio.Event, log: logging.Logger
+    merger: DailyMerger,
+    redis: Redis,
+    stop: asyncio.Event,
+    log: logging.Logger,
+    push: Notifier | None = None,
+    pushed: set[str] | None = None,
 ) -> None:
     """One hourly run of the merge loop: merge the due days if the queue drains, and
     whatever stopped them (busy queue, Redis down, a failing merge), flag any day still
@@ -156,7 +171,7 @@ async def _merge_hour(
     except Exception:  # one failed merge must not kill the service; retry next hour
         log.exception("merge failed")
     if due and not stop.is_set():
-        _flag_overdue(merger, due, log)
+        await _flag_overdue(merger, due, log, push, set() if pushed is None else pushed)
 
 
 async def _merge_when_drained(
@@ -181,9 +196,16 @@ async def _merge_when_drained(
         log.info("merged %s: %s", report.day, _merge_summary(report))
 
 
-def _flag_overdue(merger: DailyMerger, due: list[str], log: logging.Logger) -> None:
+async def _flag_overdue(
+    merger: DailyMerger,
+    due: list[str],
+    log: logging.Logger,
+    push: Notifier | None,
+    pushed: set[str],
+) -> None:
     """Log `ALERT kind=merge-overdue` for each day still unmerged MERGE_OVERDUE_MS past its
-    grace. Log-only: the merger has no notifier (see PLAN 2h)."""
+    grace, every hour; push it (Discord) only the first time per day in this process, so
+    a stuck day buzzes the phone once, not every hour. `pushed` remembers those days."""
     now = now_ms()
     try:
         still = merger.pending_days(now)
@@ -191,8 +213,16 @@ def _flag_overdue(merger: DailyMerger, due: list[str], log: logging.Logger) -> N
         still = due
     for day in still:
         late = overdue_ms(day, now)
-        if late >= MERGE_OVERDUE_MS:
-            log.warning("ALERT kind=merge-overdue day=%s hours_late=%.1f", day, late / 3.6e6)
+        if late < MERGE_OVERDUE_MS:
+            continue
+        alert = MergeOverdue(day, late)
+        log.warning(alert.format())
+        if push is not None and day not in pushed:
+            pushed.add(day)
+            try:  # outside `_merge_hour`'s try: a raising push must not kill the merger
+                await push.notify(alert)
+            except Exception as exc:  # type only: the text could hold the webhook URL
+                log.warning("merge-overdue push failed (%s)", type(exc).__name__)
 
 
 def _merge_summary(report) -> str:
@@ -209,15 +239,21 @@ def _merge_summary(report) -> str:
 
 async def _monitor(settings: Settings, test_notify: bool) -> int:
     async with httpx.AsyncClient() as client:
-        ntfy = NtfyNotifier(settings.ntfy_topic, client) if settings.ntfy_topic else None
-        notifier = _notifier(ntfy)
+        discord = _discord(settings, client)
+        notifier = _notifier(discord)
         if test_notify:
             await LogNotifier().notify(ProbeAlert())
-            if ntfy is None:
-                print("PPM_NTFY_TOPIC is not set: the alert was only logged")
+            if discord is None:
+                print("PPM_DISCORD_WEBHOOK_URL is not set: the alert was only logged")
                 return 1
-            delivered = await ntfy.send(ProbeAlert())
-            print("ntfy accepted the test push" if delivered else "ntfy push FAILED (see log)")
+            started = time.monotonic()
+            delivered = await discord.send(ProbeAlert())
+            took = time.monotonic() - started
+            print(
+                f"discord posted the test push in {took:.2f} s"
+                if delivered
+                else "discord push FAILED (see log)"
+            )
             return 0 if delivered else 1
 
         stop = _stop_event()
@@ -248,12 +284,12 @@ async def _monitor(settings: Settings, test_notify: bool) -> int:
             return 2
         logging.getLogger("ppm.monitor").info(
             "thresholds: silent after %.1f ticks, failing after %d ticks, "
-            "writer lag after %.0f s (retention %.0f s), ntfy %s",
+            "writer lag after %.0f s (retention %.0f s), discord %s",
             settings.monitor_silent_ticks,
             settings.monitor_failing_ticks,
             writer_watch.threshold_ms / 1000,
             writer_watch.retain_ms / 1000,
-            "on" if ntfy else "off",
+            "on" if discord else "off",
         )
         monitor = Monitor(
             redis, watches, notifier, writer_watch=writer_watch, writer_venues=writer_venues
@@ -263,9 +299,23 @@ async def _monitor(settings: Settings, test_notify: bool) -> int:
     return 0
 
 
-def _notifier(ntfy: NtfyNotifier | None) -> Notifier:
-    """Always log; also push to the phone when PPM_NTFY_TOPIC is set."""
-    return FanoutNotifier([LogNotifier(), *([ntfy] if ntfy else [])])
+def _discord(settings: Settings, client: httpx.AsyncClient) -> DiscordNotifier | None:
+    """The Discord push, or None when PPM_DISCORD_WEBHOOK_URL is unset. A malformed URL
+    is logged (without its value) and treated as unset: a service that crash-loops on a
+    bad secret would stop monitoring altogether, and `discord off` in the startup line
+    plus `--test-notify` show the problem."""
+    if not settings.discord_webhook_url:
+        return None
+    try:
+        return DiscordNotifier(settings.discord_webhook_url, client)
+    except ValueError as exc:
+        logging.getLogger("ppm.monitor").error("PPM_DISCORD_WEBHOOK_URL ignored: %s", exc)
+        return None
+
+
+def _notifier(push: Notifier | None) -> Notifier:
+    """Always log; also push to the phone when a push channel is configured."""
+    return FanoutNotifier([LogNotifier(), *([push] if push else [])])
 
 
 def _s3_client(settings: Settings):
@@ -334,10 +384,15 @@ async def _backup(settings: Settings, loop: bool, check: bool) -> int:
         return 0
 
     async with httpx.AsyncClient() as http:
-        ntfy = NtfyNotifier(settings.ntfy_topic, http) if settings.ntfy_topic else None
-        notifier = _notifier(ntfy)
+        discord = _discord(settings, http)
+        notifier = _notifier(discord)
         stop = _stop_event()
-        log.info("backup started: s3://%s/%s", settings.backup_bucket, settings.backup_prefix)
+        log.info(
+            "backup started: s3://%s/%s, discord %s",
+            settings.backup_bucket,
+            settings.backup_prefix,
+            "on" if discord else "off",
+        )
         failing_since: int | None = None
         last_alert: tuple[str, str] | None = None
         # First pass right away, so every deploy shows at once whether key and bucket
@@ -370,7 +425,7 @@ async def _backup(settings: Settings, loop: bool, check: bool) -> int:
 
 
 async def _backup_status(settings: Settings, lister: VersionLister | None = None) -> int:
-    """Exit 0: fresh and write-once held. 1: a problem (logged, pushed to ntfy).
+    """Exit 0: fresh and write-once held. 1: a problem (logged, pushed to Discord).
     2: couldn't check (no bucket, expired SSO, S3 error); printed only, since this runs
     on demand and the owner is looking at the terminal."""
     if not settings.backup_bucket:
@@ -398,15 +453,17 @@ async def _backup_status(settings: Settings, lister: VersionLister | None = None
     if report.ok:
         return 0
     async with httpx.AsyncClient() as http:
-        ntfy = NtfyNotifier(settings.ntfy_topic, http) if settings.ntfy_topic else None
-        await _notifier(ntfy).notify(BackupAudit(_audit_detail(report.problems)))
+        await _notifier(_discord(settings, http)).notify(
+            BackupAudit(_audit_detail(report.problems))
+        )
     return 1
 
 
 def _audit_detail(problems: tuple[str, ...], shown: int = 3) -> str:
     """The alert text: a count plus the first few problems. A bulk overwrite could flag
-    hundreds of keys, and ntfy turns a body over 4096 bytes into an attachment, so the
-    phone would show no text. The terminal output still lists every problem."""
+    hundreds of keys, and a Discord message holds 2000 characters (the notifier cuts
+    longer text, which would lose the count at the end). The terminal output still lists
+    every problem."""
     head = "; ".join(problems[:shown])
     more = len(problems) - shown
     return f"{len(problems)} problems: {head}" + (f"; … {more} more" if more > 0 else "")
