@@ -827,4 +827,5 @@ thread. `wait=true` is now merged once in the constructor (`URL.copy_merge_param
 **Live result (2026-11-30):** `a66701c` deployed to the VM with `--branch` at 06:43Z.
 Monitor, merger and backup each log `discord on` at start-up (06:43:39.9Z–06:43:40.5Z).
 The owner ran `--test-notify` on the VM and the phone buzzed. The seconds from the log
-line to the buzz were **not recorded yet**, so the PLAN item stays open until a timed re-run.
+line to the buzz were **not measured**. The owner decided that the confirmed delivery is
+the check for this item. Merged in PR #27 (`add0c82`).
