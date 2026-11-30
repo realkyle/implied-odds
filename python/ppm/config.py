@@ -7,7 +7,7 @@ not a setting: boto3 reads it from AWS_SHARED_CREDENTIALS_FILE (a Compose secret
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -19,14 +19,16 @@ class Settings:
     spool_max_bytes: int
     stream_retain_ms: int
     # Venue monitor: silent after this many ticks with no message; failing after this
-    # many ticks in a row with only error messages. Optional ntfy.sh topic for pushes.
+    # many ticks in a row with only error messages.
     monitor_silent_ticks: float = 2.5
     monitor_failing_ticks: int = 3
     # Writer-lag alert: when the oldest message the writer hasn't finished is this many
     # minute ticks old. 5 (300 s) clears a deploy (≤15 s down) and a whole VM merge (148 s)
     # and is 0.7 % of the 12 h retention, after which unread messages are trimmed (lost).
     monitor_writer_lag_ticks: float = 5.0
-    ntfy_topic: str | None = None
+    # Discord channel webhook for phone pushes (None: log only). The URL holds the
+    # webhook's token, so it's left out of repr(): a logged Settings can't leak it.
+    discord_webhook_url: str | None = field(default=None, repr=False)
     monitor_venues: tuple[str, ...] | None = None  # None: every recorder
     # Off-machine backup (S3). The bucket name comes from `terraform output backup_bucket`.
     backup_bucket: str | None = None
@@ -48,7 +50,7 @@ class Settings:
             monitor_silent_ticks=float(os.environ.get("PPM_MONITOR_SILENT_TICKS", "2.5")),
             monitor_failing_ticks=int(os.environ.get("PPM_MONITOR_FAILING_TICKS", "3")),
             monitor_writer_lag_ticks=float(os.environ.get("PPM_MONITOR_WRITER_LAG_TICKS", "5")),
-            ntfy_topic=os.environ.get("PPM_NTFY_TOPIC") or None,
+            discord_webhook_url=os.environ.get("PPM_DISCORD_WEBHOOK_URL") or None,
             monitor_venues=_csv(os.environ.get("PPM_MONITOR_VENUES")),
             backup_bucket=os.environ.get("PPM_BACKUP_BUCKET") or None,
             backup_prefix=os.environ.get("PPM_BACKUP_PREFIX", "vm/"),

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from datetime import UTC, datetime
 
 import pytest
@@ -128,3 +129,64 @@ async def test_stop_set_as_the_queue_drains_does_not_start_a_merge(redis, caplog
     merger = FakeMerger([OLD])  # queue already empty: drained on the first check
     await cli._merge_hour(merger, redis, stop, log)
     assert merger.merged == 0
+
+
+class Pushes:
+    """Records what the merger pushed (stands in for the Discord notifier)."""
+
+    def __init__(self) -> None:
+        self.events: list = []
+
+    async def notify(self, event) -> None:
+        self.events.append(event)
+
+
+async def test_a_stuck_day_is_logged_every_hour_but_pushed_once(redis, caplog):
+    """PLAN 2i: merge-overdue goes to the phone, but a day stuck for hours must not buzz
+    it every hour. The log line still repeats hourly (it's how a human sees it's ongoing)."""
+    merger = FakeMerger([OLD], fail=True)
+    push, pushed = Pushes(), set()
+    with caplog.at_level(logging.INFO, logger="ppm.merge"):
+        for _ in range(3):  # three hourly passes
+            await cli._merge_hour(merger, redis, asyncio.Event(), log, push, pushed)
+    assert len(_overdue_alerts(caplog)) == 3
+    assert [e.day for e in push.events] == [OLD]
+    assert push.events[0].format().startswith(f"ALERT kind=merge-overdue day={OLD} hours_late=")
+
+
+async def test_each_overdue_day_is_pushed_once(redis, caplog):
+    merger = FakeMerger([OLD, "2026-01-02"], fail=True)
+    push, pushed = Pushes(), set()
+    for _ in range(2):
+        await cli._merge_hour(merger, redis, asyncio.Event(), log, push, pushed)
+    assert sorted(e.day for e in push.events) == [OLD, "2026-01-02"]
+
+
+async def test_a_day_not_yet_overdue_is_not_pushed(redis, make, fast_drain):
+    await _busy_queue(redis, make)
+    fresh = datetime.now(UTC).date().isoformat()
+    push = Pushes()
+    await cli._merge_hour(FakeMerger([fresh]), redis, asyncio.Event(), log, push, set())
+    assert push.events == []
+
+
+async def test_overdue_log_line_text_is_unchanged(redis, caplog):
+    """The MergeOverdue event reuses the 2h log text exactly, so old greps still match."""
+    with caplog.at_level(logging.INFO, logger="ppm.merge"):
+        await cli._merge_hour(FakeMerger([OLD], fail=True), redis, asyncio.Event(), log)
+    (line,) = _overdue_alerts(caplog)
+    assert re.fullmatch(rf"ALERT kind=merge-overdue day={OLD} hours_late=\d+\.\d", line)
+
+
+class RaisingPush:
+    async def notify(self, event) -> None:
+        raise RuntimeError("bug in a notifier")
+
+
+async def test_a_raising_push_does_not_kill_the_merge_hour(redis, caplog):
+    """Review finding: `_flag_overdue` runs outside `_merge_hour`'s try."""
+    with caplog.at_level(logging.INFO, logger="ppm.merge"):
+        await cli._merge_hour(
+            FakeMerger([OLD], fail=True), redis, asyncio.Event(), log, RaisingPush(), set()
+        )
+    assert "merge-overdue push failed (RuntimeError)" in caplog.text

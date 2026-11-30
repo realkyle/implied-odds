@@ -50,11 +50,13 @@ services:
   merger:
     image: ppm:faulttest
     networks: [backend]
+    environment: # merged key by key with the base file's map
+      PPM_DISCORD_WEBHOOK_URL: "" # never push test-stack alerts to the owner's phone
 
   monitor:
     image: ppm:faulttest
     networks: [backend]
     environment:
       REDIS_URL: redis://redis:6379/0
-      PPM_NTFY_TOPIC: "" # never push test-stack alerts to the owner's phone
+      PPM_DISCORD_WEBHOOK_URL: "" # never push test-stack alerts to the owner's phone
       PPM_MONITOR_VENUES: deribit,kalshi,polymarket,reference # no settlements in this stack
