@@ -824,5 +824,7 @@ thread. `wait=true` is now merged once in the constructor (`URL.copy_merge_param
   `PPM_DISCORD_WEBHOOK_URL=$(security find-generic-password -s ppm-discord-webhook -w) … ppm backup --status`.
   The laptop monitor stays push-off: it isn't canonical, and it would double every VM alert.
 
-**Live result:** pending (one real test alert on the VM: seconds from the `ALERT kind=test`
-log line to the phone buzzing).
+**Live result (2026-11-30):** `a66701c` deployed to the VM with `--branch` at 06:43Z.
+Monitor, merger and backup each log `discord on` at start-up (06:43:39.9Z–06:43:40.5Z).
+The owner ran `--test-notify` on the VM and the phone buzzed. The seconds from the log
+line to the buzz were **not recorded yet**, so the PLAN item stays open until a timed re-run.
