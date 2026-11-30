@@ -1,7 +1,10 @@
 # Off-machine backup of the merged data and the hash-chain head.
 #
-# Layout (written by the nightly sync, Stage 2c): vm/ for the VM's chain, laptop/ for the
-# laptop's. Each machine has its own manifest, so the two chains are never mixed.
+# Layout: vm/ holds the VM's chain (canonical for dates >= 2026-11-14; written nightly
+# by `ppm backup --loop`). laptop/ holds the laptop's chain, uploaded once by the owner in
+# Stage 2d3 and then sealed (statement LaptopHistorySealed below); it is canonical only
+# for 2026-11-11 -> 2026-11-13. Each machine has its own manifest, so the two chains are
+# never mixed.
 
 data "aws_caller_identity" "current" {}
 
@@ -143,6 +146,37 @@ data "aws_iam_policy_document" "backup_bucket" {
       test     = "Null"
       variable = "s3:if-match"
       values   = ["false"] # header present
+    }
+  }
+
+  # Seal on the laptop's chain (2d3). The laptop stopped recording at the cutover, so
+  # laptop/ is complete and must not change. The owner's SSO session is an admin, which
+  # the VM-only statements above don't cover, so this Deny names every principal. An
+  # explicit Deny beats any Allow, so no object-level write or delete gets through, even
+  # from an admin. (s3:PutObject also covers CopyObject and multipart uploads; a batch
+  # DeleteObjects is checked per key as s3:DeleteObject.)
+  # Not a hard lock: an admin can still replace or delete this bucket policy, and a future
+  # lifecycle Expiration rule would delete objects without a principal being involved.
+  # Denying those bucket actions would lock Terraform out too, so by convention the only
+  # way to lift the seal (e.g. a rollback that recorded more laptop data) is removing this
+  # statement in a reviewed change + `terraform apply`. Reads (Get/List) stay allowed, so
+  # `ppm restore` works; S3's own cleanup of incomplete uploads is unaffected.
+  statement {
+    sid    = "LaptopHistorySealed"
+    effect = "Deny"
+    actions = [
+      "s3:PutObject",
+      "s3:DeleteObject",
+      "s3:DeleteObjectVersion",
+      "s3:PutObjectTagging",
+      "s3:PutObjectVersionTagging",
+      "s3:DeleteObjectTagging",
+      "s3:DeleteObjectVersionTagging",
+    ]
+    resources = ["${aws_s3_bucket.backup.arn}/laptop/*"]
+    principals {
+      type        = "*"
+      identifiers = ["*"]
     }
   }
 }
