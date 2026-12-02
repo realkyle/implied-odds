@@ -1,7 +1,5 @@
 # Pricing Prediction Markets with the Options Market — Project Plan
 
-Nov 10, 2026 · @kale
-
 ## Overview
 
 **Core question:** do prediction markets price crypto events the same way the options market does? If not, where do they disagree, why, and is the gap tradeable after fees and hedging?
