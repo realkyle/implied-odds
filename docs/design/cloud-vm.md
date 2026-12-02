@@ -6,8 +6,9 @@ there; see §8). **2c1 deployed 2026-11-14** (write-once S3 backup service; the 
 check passes against real S3); **first real upload 2026-11-15** (491.0 MB in 13.1 s; see §9).
 **2c2 tested 2026-11-15** (restore + tamper; §10). **2e deployed and tested 2026-11-15**
 (tick-aligned deploy, 0 ticks lost in 4 deploys; §11). **2f built and tested 2026-11-15**
-(`ppm backup --status`, owner SSO, on demand; §12). **2d3 in progress 2026-11-30** (laptop chain
-uploaded to `laptop/` and restore-verified; canonical rule and cost written down; §16).
+(`ppm backup --status`, owner SSO, on demand; §12). **2d3 done 2026-12-02** (cutover: laptop
+stopped 2026-12-01 20:36Z, final laptop chain seq=272 in `laptop/` and sealed, VM chain
+canonical from 2026-11-14; ≈ $12.48/month at list price; §16).
 
 ## 1. Problem and "done"
 
@@ -858,8 +859,8 @@ Three things were still open:
 | 2026-11-11 → 2026-11-13 | **laptop chain**, S3 `laptop/` (sealed) | `AWS_PROFILE=ppm PPM_BACKUP_BUCKET=… PPM_BACKUP_PREFIX=laptop/ ppm restore --to DIR`, then `PPM_DATA_DIR=DIR ppm verify --expect-head <laptop head>` |
 | 2026-11-14 onward | **VM chain**, S3 `vm/` | `AWS_PROFILE=ppm PPM_BACKUP_BUCKET=… ppm restore --to DIR` (default prefix `vm/`), then `PPM_DATA_DIR=DIR ppm verify --expect-head <newest vm head>` |
 
-The VM chain becomes canonical when the cutover steps below have passed. Until then the
-laptop still records alongside it.
+The VM chain became canonical on 2026-12-02, when the cutover steps below had passed (see
+Results). The laptop stopped recording at 2026-12-01 20:36Z.
 
 - **A clean date switch; sources are never mixed within a day.** 2026-11-14 00:00–00:23Z
   (before the VM's first tick) is a documented gap. The laptop has those 23 minutes, but
@@ -899,7 +900,9 @@ s3://ppm-backup-…/
 2. Write the rule down (this section).
 3. **Owner stops the laptop recorders** just after a minute tick, ideally ~23:59:30Z, so
    the last laptop day is complete. Check `scripts/recording.sh status` shows
-   `pending 0` / `lag 0` first, then `scripts/recording.sh stop`.
+   `pending 0` / `lag 0` first, then `scripts/recording.sh stop`. Confirm it took effect:
+   `status` shows every process `STOPPED`, and `pgrep -fl "ppm (writer|record|merge|monitor)"`
+   prints nothing (the 2026-11-30 stop silently didn't; see Results).
    - `stop` stops the writer **first** and then gives each recorder up to 30 s to finish,
      so a late publish (a paged or settlements fetch) can be left unread in Redis.
      So: run `status` again while Redis is still up. If any stream shows pending or
@@ -937,7 +940,46 @@ data needs the seal lifted before any further `laptop/` upload. That is delibera
   `tables/deribit_futures/date=2026-11-12/part-1.parquet` →
   `FAIL seq=13 … file hash mismatch: contents changed`, exit 1. The copy was then deleted.
 
+**Step 3, not as planned: the first stop never took effect.** The owner ran
+`recording.sh stop` at 2026-11-30 23:59:30Z, but at 2026-12-01 20:34Z all 8 laptop
+processes were still running, with the same PIDs as since 2026-11-12. The laptop merger
+had merged 2026-11-30 itself at 02:29Z, and 2026-12-01 was in staging. Why the stop
+missed is unknown; the likely cause is that it was run from another shell or checkout
+(not checked). No harm done: those days are not canonical. Owner's call: stop at once,
+and **the last laptop day is a partial 2026-12-01** (to 20:36Z). Lesson: after `stop`,
+confirm with `status` (all `STOPPED`) and `pgrep -fl "ppm (writer|record|merge|monitor)"`
+(no output).
+
+**Steps 3–7 (2026-12-01 20:35Z → 2026-12-02 07:44Z):**
+- `stop` 20:35:57 → 20:36:11Z, exit 0, `pgrep` empty. Right after: lag
+  reference 4 / kalshi 3 / polymarket 16 / deribit 6, the late-publish case from step 3.
+  `ppm writer` drained it to 0 in ~4 s (writer stopped 20:36:27Z).
+- `ppm merge --date 2026-12-01` at 06:19:49Z 12-02: 1.9 s, 13 entries. No `date=` dirs left
+  in `data/staging` or `data/raw` (use `find … -name 'date=*'`; in zsh an unmatched
+  `ls` glob fails with "no matches found"). Laptop `verify`: **273 entries, final
+  seq=272, head `df4016afb9218ed55521f64335c60cb3bf77746cc4c1bdafad2862dfb5fb67b6`**.
+  `docker compose stop redis`: Exited (137) at the 10 s stop timeout; the queue was
+  already drained, and the volume is kept.
+- VM `verify`: 234 entries, head `bed544114c8e…`, exit 0. `backup --status` (`vm/`): OK,
+  head `000233` 3.8 h old, 272/272/0.
+- Second `laptop/` upload: head seq=272 `df4016afb921…`, 26 new entries/files,
+  187.6 MB, 24.7 s. Restore to a fresh dir: **727.5 s** by `ppm`'s clock, 4.5 GB. The wall
+  clock was 4780 s because the laptop slept part way through (`pmset` log). `verify
+  --expect-head df4016af…` → `verified 273 entries`, exit 0.
+- Seal: `terraform plan` showed 1 change (`LaptopHistorySealed` added to the bucket
+  policy, other statements unchanged); owner OK; applied 07:44Z. Probe `put-object` to
+  `laptop/probe/20261202T074430Z.txt` as the owner's SSO admin → **AccessDenied** ("explicit
+  deny in a resource-based policy"), and `head-object` gives 404. `--status` on `laptop/`: head `000272`,
+  **277 keys, 277 versions, 0 delete markers**, exit 0: 273 data files + manifest and head
+  for seq 246 and for seq 272. These are the counts from just after the denied probe; the
+  probe added nothing.
+- **Step 7, VM night 2026-12-02 (first night after the stop):** `queue drained after 1.3 s;
+  merging ['2026-12-01']` at 02:07:01.6Z → merged in **149.1 s** (142320 → 13 files,
+  477.0 MB); backup head seq=233 `bed544114c8e…` at **02:37:14Z** (13 files, 14.9 s);
+  `--status` OK. Its head matches the VM `verify` head.
+
 Laptop-only part of the chain: seq 0–38 = 2026-11-11 → 2026-11-13 (680 MB).
+Final laptop head (sealed in `laptop/`): seq=272 `df4016afb9218ed55521f64335c60cb3bf77746cc4c1bdafad2862dfb5fb67b6`.
 
 ### Cost (measured 2026-11-30, us-east-1)
 

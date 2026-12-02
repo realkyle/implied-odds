@@ -52,6 +52,8 @@ flowchart LR
 
 Design decisions and trade-offs: [`docs/design/recorder-pipeline.md`](docs/design/recorder-pipeline.md).
 
+**Where the data lives.** Since 2026-11-14 a cloud VM records everything, and its hash chain (backed up to S3 `vm/`) is the canonical dataset. The first three days (2026-11-11 → 13) come from the earlier laptop recorder, whose chain is a separate, sealed copy in S3 `laptop/`: a bucket policy denies every write and delete there. The VM plus S3 cost ≈ $12.50/month at list price ([cost and cutover](docs/design/cloud-vm.md)).
+
 ## Stack
 
 Python 3.11 (asyncio, httpx, redis-py, pyarrow) · C++20 with pybind11 (CMake, GoogleTest, Google Benchmark) ·
