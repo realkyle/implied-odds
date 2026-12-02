@@ -6,7 +6,9 @@ there; see §8). **2c1 deployed 2026-11-14** (write-once S3 backup service; the 
 check passes against real S3); **first real upload 2026-11-15** (491.0 MB in 13.1 s; see §9).
 **2c2 tested 2026-11-15** (restore + tamper; §10). **2e deployed and tested 2026-11-15**
 (tick-aligned deploy, 0 ticks lost in 4 deploys; §11). **2f built and tested 2026-11-15**
-(`ppm backup --status`, owner SSO, on demand; §12). 2d is not built yet.
+(`ppm backup --status`, owner SSO, on demand; §12). **2d3 done 2026-12-02** (cutover: laptop
+stopped 2026-12-01 20:36Z, final laptop chain seq=272 in `laptop/` and sealed, VM chain
+canonical from 2026-11-14; ≈ $12.48/month at list price; §16).
 
 ## 1. Problem and "done"
 
@@ -93,6 +95,10 @@ State is local and git-ignored. `terraform.tfvars` (the owner's IP) is git-ignor
 | Requests (a few hundred PUTs per night) | < $0.01 |
 
 Account budget alarm: $20/month.
+
+Measured on 2026-11-30 (Cost Explorer usage × list price): billed **$0.00** for November
+(trial + credit). List price ≈ **$12.48/month** in December 2026, rising ~$0.35/month
+each month; storage grows ~15 GB/month, not 12.6. Details in §16.
 
 ## 6. What went wrong (2a)
 
@@ -829,3 +835,188 @@ Monitor, merger and backup each log `discord on` at start-up (06:43:39.9Z–06:4
 The owner ran `--test-notify` on the VM and the phone buzzed. The seconds from the log
 line to the buzz were **not measured**. The owner decided that the confirmed delivery is
 the check for this item. Merged in PR #27 (`add0c82`).
+
+## 16. Stage 2d3: cutover and cost (2026-11-30)
+
+**Problem.** The VM has recorded since 2026-11-14 00:23Z, and its coverage has matched or
+beaten the laptop's on every measured day (2d1: 11-15 VM 100.00 % vs laptop 98.47 %).
+Three things were still open:
+- the dataset had no written "source of truth";
+- 2026-11-11 → 2026-11-13 existed on the laptop disk only;
+- the laptop was still recording a second copy nobody needs.
+
+**Done means:**
+- the canonical rule is written down (below);
+- the laptop chain is off the machine, restorable and verified;
+- the laptop recorders are stopped by the owner, with VM `verify` + `ppm backup --status`
+  OK afterwards and laptop `verify` still passing;
+- `$/month` is recorded.
+
+### The canonical rule
+
+| Dates (UTC) | Canonical source | How analysis reads it |
+|---|---|---|
+| 2026-11-11 → 2026-11-13 | **laptop chain**, S3 `laptop/` (sealed) | `AWS_PROFILE=ppm PPM_BACKUP_BUCKET=… PPM_BACKUP_PREFIX=laptop/ ppm restore --to DIR`, then `PPM_DATA_DIR=DIR ppm verify --expect-head <laptop head>` |
+| 2026-11-14 onward | **VM chain**, S3 `vm/` | `AWS_PROFILE=ppm PPM_BACKUP_BUCKET=… ppm restore --to DIR` (default prefix `vm/`), then `PPM_DATA_DIR=DIR ppm verify --expect-head <newest vm head>` |
+
+The VM chain became canonical on 2026-12-02, when the cutover steps below had passed (see
+Results). The laptop stopped recording at 2026-12-01 20:36Z.
+
+- **A clean date switch; sources are never mixed within a day.** 2026-11-14 00:00–00:23Z
+  (before the VM's first tick) is a documented gap. The laptop has those 23 minutes, but
+  filling them would bring back cross-machine timestamp and settlement-alignment questions
+  for one small window.
+- **Two chains, never joined.** Each machine's manifest is its own hash chain from seq 0.
+  Importing the laptop days into the VM chain as amendments was rejected: the VM chain
+  would then claim data the VM never recorded, and 680 MB would have to be shipped to the
+  VM. Each head is written down here, so either chain can be checked on its own.
+- **The laptop's `data/` is frozen in place.** It is not deleted (it's the original copy
+  of 11-11 → 11-13), the manifest is untouched, and `ppm verify` keeps passing. Nothing
+  runs the writer or merger against it again, except a rollback (below). Its Redis
+  container is stopped (`docker compose stop redis`); its volume is kept.
+- The laptop's 11-14 → cutover days are also in `laptop/`, as a second, independent
+  recording for cross-checks (like 2d1). They are **not** canonical.
+
+### Layout in the bucket
+
+```
+s3://ppm-backup-…/
+  vm/       VM chain, written nightly by `ppm backup --loop` (VM key; write-once via the If-None-Match policy)
+  laptop/   laptop chain, uploaded by the owner's SSO session with `ppm backup` (one-shot);
+            then sealed: Deny Put/Delete/DeleteVersion on laptop/* for every principal
+```
+
+| Decision | Alternatives | Why |
+|---|---|---|
+| Same bucket, `laptop/` prefix, **whole** laptop chain | `laptop/` with only seq 0–38 (needs a new `--upto-seq`); a separate bucket | Zero new code (`PPM_BACKUP_PREFIX`), same tested write-once upload. The second upload after the final merge goes through `BackupJob`'s fork check, which proves the chain only grew. ~4.4 GB ≈ $0.10/month. A separate bucket guards against mistakes that a prefix-scoped policy already covers |
+| **Seal** `laptop/*` with a bucket-policy Deny for principal `*` (Put/Delete/DeleteVersion + object tagging) | Convention only (If-None-Match + versioning + a one-off version count) | The owner's SSO session is an admin, so the VM-only Deny doesn't apply to it. An explicit Deny beats any Allow for every object-level write. Not a hard lock: an admin can still edit the bucket policy, and a lifecycle Expiration rule would bypass it. By convention, lifting it is a reviewed Terraform change |
+| Clean date switch at 2026-11-14 | Fill 00:00–00:23Z of 11-14 from the laptop | Never mix machines within a day |
+| Cost = Cost Explorer usage quantities × list price | Pricing math only; the billed amount only | The bill is $0 in a trial, and estimates drift (see below) |
+
+### Cutover order (and why this order)
+
+1. **Upload the laptop chain to `laptop/` first, while nothing has changed.** If it fails,
+   there is nothing to roll back.
+2. Write the rule down (this section).
+3. **Owner stops the laptop recorders** just after a minute tick, ideally ~23:59:30Z, so
+   the last laptop day is complete. Check `scripts/recording.sh status` shows
+   `pending 0` / `lag 0` first, then `scripts/recording.sh stop`. Confirm it took effect:
+   `status` shows every process `STOPPED`, and `pgrep -fl "ppm (writer|record|merge|monitor)"`
+   prints nothing (the 2026-11-30 stop silently didn't; see Results).
+   - `stop` stops the writer **first** and then gives each recorder up to 30 s to finish,
+     so a late publish (a paged or settlements fetch) can be left unread in Redis.
+     So: run `status` again while Redis is still up. If any stream shows pending or
+     lag > 0, run `uv run ppm writer` until both are 0, then Ctrl-C.
+   - After 00:00Z, `uv run ppm merge --date <that day>` (merges at once; no Redis
+     needed). Then check `data/staging/` and `data/raw/` hold no `date=` directories.
+     The laptop has slept through merges before; `ppm merge` with no flags merges every
+     day past its grace period. Then `uv run ppm verify`.
+   - Then `docker compose stop redis` (the volume is kept).
+4. Right after: VM `ppm verify`, `ppm backup --status` (`vm/`), laptop `ppm verify`.
+5. Second `laptop/` upload (extends the chain to the final seq), then restore +
+   `verify --expect-head` again.
+6. Seal: `terraform apply` of `LaptopHistorySealed` (owner OKs), then a probe Put as the
+   owner must be denied.
+7. **Proof:** the next VM night merges at ~02:07Z and backs up at ~02:37Z with
+   `--status` OK.
+
+**Rollback.** If a VM check fails after step 3, the owner runs `scripts/recording.sh start`
+on the laptop right away. `data/` and Redis are intact, so the cost is a few minutes of
+gap in a non-canonical copy. The cutover isn't declared until the VM checks pass. The
+laptop stays restartable for 7 days. After the seal, a rollback that records more laptop
+data needs the seal lifted before any further `laptop/` upload. That is deliberate.
+
+### Results
+
+**Step 1 (2026-11-30 07:18–07:45Z, laptop still recording, owner SSO):**
+- Laptop `verify` before upload: 247 entries, head seq=246 `bac15e66ab7c…` (3.2 s).
+- Upload with `PPM_BACKUP_PREFIX=laptop/ ppm backup` (one-shot): 247 new entries,
+  247 files, **4363.6 MB in 503.3 s** (~8.7 MB/s up), 0 already there.
+- `PPM_BACKUP_PREFIX=laptop/ ppm backup --status`: versioning Enabled; head `000246`,
+  0.0 h old; **249 keys, 249 versions, 0 delete markers** (247 files + manifest + head).
+- Restore to a fresh scratch directory: **656.0 s** (~6.7 MB/s down). `verify
+  --expect-head bac15e66…` → `verified 247 entries` (3.1 s), exit 0.
+- Failure test: one byte flipped in the restored
+  `tables/deribit_futures/date=2026-11-12/part-1.parquet` →
+  `FAIL seq=13 … file hash mismatch: contents changed`, exit 1. The copy was then deleted.
+
+**Step 3, not as planned: the first stop never took effect.** The owner ran
+`recording.sh stop` at 2026-11-30 23:59:30Z, but at 2026-12-01 20:34Z all 8 laptop
+processes were still running, with the same PIDs as since 2026-11-12. The laptop merger
+had merged 2026-11-30 itself at 02:29Z, and 2026-12-01 was in staging. Why the stop
+missed is unknown; the likely cause is that it was run from another shell or checkout
+(not checked). No harm done: those days are not canonical. Owner's call: stop at once,
+and **the last laptop day is a partial 2026-12-01** (to 20:36Z). Lesson: after `stop`,
+confirm with `status` (all `STOPPED`) and `pgrep -fl "ppm (writer|record|merge|monitor)"`
+(no output).
+
+**Steps 3–7 (2026-12-01 20:35Z → 2026-12-02 07:44Z):**
+- `stop` 20:35:57 → 20:36:11Z, exit 0, `pgrep` empty. Right after: lag
+  reference 4 / kalshi 3 / polymarket 16 / deribit 6, the late-publish case from step 3.
+  `ppm writer` drained it to 0 in ~4 s (writer stopped 20:36:27Z).
+- `ppm merge --date 2026-12-01` at 06:19:49Z 12-02: 1.9 s, 13 entries. No `date=` dirs left
+  in `data/staging` or `data/raw` (use `find … -name 'date=*'`; in zsh an unmatched
+  `ls` glob fails with "no matches found"). Laptop `verify`: **273 entries, final
+  seq=272, head `df4016afb9218ed55521f64335c60cb3bf77746cc4c1bdafad2862dfb5fb67b6`**.
+  `docker compose stop redis`: Exited (137) at the 10 s stop timeout; the queue was
+  already drained, and the volume is kept.
+- VM `verify`: 234 entries, head `bed544114c8e…`, exit 0. `backup --status` (`vm/`): OK,
+  head `000233` 3.8 h old, 272/272/0.
+- Second `laptop/` upload: head seq=272 `df4016afb921…`, 26 new entries/files,
+  187.6 MB, 24.7 s. Restore to a fresh dir: **727.5 s** by `ppm`'s clock, 4.5 GB. The wall
+  clock was 4780 s because the laptop slept part way through (`pmset` log). `verify
+  --expect-head df4016af…` → `verified 273 entries`, exit 0.
+- Seal: `terraform plan` showed 1 change (`LaptopHistorySealed` added to the bucket
+  policy, other statements unchanged); owner OK; applied 07:44Z. Probe `put-object` to
+  `laptop/probe/20261202T074430Z.txt` as the owner's SSO admin → **AccessDenied** ("explicit
+  deny in a resource-based policy"), and `head-object` gives 404. `--status` on `laptop/`: head `000272`,
+  **277 keys, 277 versions, 0 delete markers**, exit 0: 273 data files + manifest and head
+  for seq 246 and for seq 272. These are the counts from just after the denied probe; the
+  probe added nothing.
+- **Step 7, VM night 2026-12-02 (first night after the stop):** `queue drained after 1.3 s;
+  merging ['2026-12-01']` at 02:07:01.6Z → merged in **149.1 s** (142320 → 13 files,
+  477.0 MB); backup head seq=233 `bed544114c8e…` at **02:37:14Z** (13 files, 14.9 s);
+  `--status` OK. Its head matches the VM `verify` head.
+
+Laptop-only part of the chain: seq 0–38 = 2026-11-11 → 2026-11-13 (680 MB).
+Final laptop head (sealed in `laptop/`): seq=272 `df4016afb9218ed55521f64335c60cb3bf77746cc4c1bdafad2862dfb5fb67b6`.
+
+### Cost (measured 2026-11-30, us-east-1)
+
+**November 2026, measured usage** (Cost Explorer, 11-01 → 11-30, by usage type):
+
+| Usage | Quantity | List price | At list |
+|---|---|---|---|
+| Lightsail `small_3_0` bundle | 381.4 h | $12/month ($0.016129/h) | $6.15 |
+| S3 Standard storage | 1.772 GB-month | $0.023/GB-month | $0.041 |
+| S3 Tier1 requests (PUT/LIST) | 1074 | $0.005 per 1,000 | $0.005 |
+| S3 Tier2 requests (GET/HEAD) | 1122 | $0.0004 per 1,000 | < $0.001 |
+| Data transfer out | 1.85 GB (S3) + 1.53 GB (Lightsail) | first 100 GB/month free; Lightsail 3 TB included | $0 |
+
+- **Billed: $0.00.** S3 usage of **$0.0466** (CE `Usage`) is cancelled by a credit of
+  −$0.0466 (CE `Credit`). The pricing math above gives the same $0.0466, which
+  cross-checks the method. Lightsail bundle usage is charged at $0, a free trial on the
+  bundle. Cost Explorer doesn't show its end date; check Billing → Free Tier in the
+  console. The account plan is `PAID` with $0 credits left (`freetier
+  get-account-plan-state`), so S3 will soon be billed as usual.
+- **List-price run rate, December 2026: ≈ $12.48/month.**
+  - Lightsail: $12.00.
+  - S3 storage: ≈ 20.5 GB-month average, **$0.47**. The month starts at about 12.9 GB
+    (`vm/` ~8.4 + `laptop/` ~4.5) and `vm/` adds ~15 GB during it.
+  - Requests: about 2,000 PUT/month, ≈ $0.01.
+- **Growth: +≈ $0.35/month each month.** `vm/` grows **~0.49 GB/day ≈ 15 GB/month**
+  (7.88 GB over 16 days). That is above the 2026-11-13 estimate of 12.6 GB/month (§5).
+  At list price this reaches ~$16/month after a year. It crosses the $20 budget alarm
+  when S3 holds ~350 GB, about 22 months in.
+- **Egress risk:** `ppm restore` downloads one prefix's whole chain (today `vm/` ≈
+  7.9 GB, `laptop/` ≈ 4.4 GB). That is free up to 100 GB/month, then $0.09/GB, so a
+  monthly restore of a 1-year `vm/` (~190 GB) would cost ~$8 each time. The code can't
+  restore a date range or extend an existing restore yet (it refuses a non-empty
+  directory). That is future work for analysis, not built.
+- **`--status` on `laptop/` after the seal** will always report a stale head (> 26 h), so
+  exit 1 and a Discord `backup-audit` push. That is expected for a frozen chain. The
+  regular check audits `vm/` only.
+
+Prices are from the AWS Price List API (`pricing get-products`, AmazonS3 /
+AWSDataTransfer, us-east-1) and the Lightsail pricing page, read on 2026-11-30. Each
+Cost Explorer API call costs $0.01; this section used 4.
